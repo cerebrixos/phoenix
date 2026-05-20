@@ -5,7 +5,9 @@ Executes Python code locally via a CPython 3.12 WebAssembly binary using the
 ``wasmtime`` runtime. Stateless — inherits BaseNoSessionBackend.
 
 The WASM binary is downloaded on first use via _download.ensure_wasm_binary().
-Execution runs in a thread pool to avoid blocking the event loop.
+Execution runs in a thread pool to avoid blocking the event loop. Each store
+caps the guest's WebAssembly linear memory (_MAX_WASM_MEMORY_BYTES) so a single
+execution cannot exhaust host RAM.
 
 Requires the ``wasmtime`` package (optional extra). Runtime imports are lazy
 inside ``_run_wasm`` and ``_get_engine_and_module`` so the module remains
@@ -45,6 +47,13 @@ _WASM_BINARY_PATH_ENV = "PHOENIX_WASM_BINARY_PATH"
 
 _DEFAULT_TIMEOUT_SECONDS = 30
 _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="wasm-sandbox")
+
+# Upper bound on a single guest's WebAssembly linear memory. memory.grow past
+# this fails inside the guest (a MemoryError in CPython-WASM) instead of
+# OOM-killing the Phoenix process. With _EXECUTOR's 4 workers the worst-case
+# host footprint is bounded at 4 × this. Generous enough for normal evaluator
+# code; bump this constant if a legitimate workload needs more.
+_MAX_WASM_MEMORY_BYTES = 256 * 1024 * 1024
 
 
 # Module-level cache: path → (engine, compiled module).
@@ -94,6 +103,11 @@ def _run_wasm(binary_path: Path, code: str, timeout: int) -> ExecutionResult:
         store = _wasm.Store(engine)
         store.set_wasi(wasi)
         store.set_epoch_deadline(timeout)
+        # Cap the guest's linear memory so one execution cannot exhaust host
+        # RAM. Must be set before instantiate(), when the guest memory is
+        # created; an over-cap memory.grow then fails inside the guest rather
+        # than OOM-killing the Phoenix process.
+        store.set_limits(memory_size=_MAX_WASM_MEMORY_BYTES)
 
         instance = linker.instantiate(store, module)
         exports = instance.exports(store)
